@@ -385,4 +385,110 @@ def cancel_booking(pnr_number):
 
         conn.commit()
         cursor.close()
-        return True, f"PNR {
+        return True, f"PNR {pnr_number.strip().upper()} cancelled and {pax_count} seat(s) restored."
+    except pymysql.Error as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return False, f"Cancellation failed: {exc}"
+    finally:
+        _close_connection(conn)
+
+
+def get_booking_by_pnr(pnr_number):
+    conn = None
+    try:
+        conn = get_connection()
+        if conn is None:
+            return None, []
+
+        cursor = conn.cursor(DictCursor)
+        has_train_id = _has_column(cursor, "trains", "train_id")
+        join_cond = "b.train_id = t.train_id" if has_train_id else "b.train_number = t.train_number"
+
+        cursor.execute(
+            f"""
+            SELECT
+                b.booking_id,
+                b.pnr_number,
+                b.journey_date,
+                b.total_fare,
+                b.status,
+                t.train_number,
+                t.train_name,
+                s1.station_code AS source_code,
+                s1.station_name AS source_name,
+                s2.station_code AS dest_code,
+                s2.station_name AS dest_name
+            FROM bookings b
+            JOIN trains t ON {join_cond}
+            JOIN stations s1 ON b.source_station_id = s1.station_id
+            JOIN stations s2 ON b.destination_station_id = s2.station_id
+            WHERE b.pnr_number = %s
+            """,
+            (pnr_number.strip().upper(),),
+        )
+        booking = cursor.fetchone()
+        if not booking:
+            cursor.close()
+            return None, []
+
+        cursor.execute(
+            """
+            SELECT
+                p.full_name,
+                p.age,
+                p.gender,
+                p.berth_preference,
+                bp.seat_number
+            FROM booking_passengers bp
+            JOIN passengers p ON bp.passenger_id = p.passenger_id
+            WHERE bp.booking_id = %s
+            """,
+            (booking["booking_id"],),
+        )
+        passengers = cursor.fetchall()
+        cursor.close()
+        return booking, passengers
+    finally:
+        _close_connection(conn)
+
+
+def get_user_bookings(user_id):
+    conn = None
+    try:
+        conn = get_connection()
+        if conn is None:
+            return []
+
+        cursor = conn.cursor(DictCursor)
+        has_train_id = _has_column(cursor, "trains", "train_id")
+        join_cond = "b.train_id = t.train_id" if has_train_id else "b.train_number = t.train_number"
+
+        cursor.execute(
+            f"""
+            SELECT
+                b.pnr_number,
+                t.train_number,
+                t.train_name,
+                s1.station_code AS src,
+                s2.station_code AS dst,
+                b.journey_date,
+                b.total_fare,
+                b.status
+            FROM bookings b
+            JOIN trains t ON {join_cond}
+            JOIN stations s1 ON b.source_station_id = s1.station_id
+            JOIN stations s2 ON b.destination_station_id = s2.station_id
+            WHERE b.user_id = %s
+            ORDER BY b.booking_id DESC
+            """,
+            (int(user_id),),
+        )
+        rows = cursor.fetchall()
+        cursor.close()
+        return rows
+    finally:
+        _close_connection(conn)
