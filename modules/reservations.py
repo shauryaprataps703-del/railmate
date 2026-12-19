@@ -4,6 +4,9 @@ import pymysql
 from pymysql.cursors import DictCursor
 from modules.database import get_connection
 
+DEFAULT_BASE_FARE = 500.0
+DEFAULT_TOTAL_SEATS = 100
+
 
 def _close_connection(conn):
     if conn is not None:
@@ -11,6 +14,23 @@ def _close_connection(conn):
             conn.close()
         except Exception:
             pass
+
+
+def _has_column(cursor, table_name, column_name):
+    cursor.execute(
+        """
+        SELECT COUNT(*) AS cnt
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = %s
+          AND COLUMN_NAME = %s
+        """,
+        (table_name, column_name),
+    )
+    row = cursor.fetchone()
+    if isinstance(row, dict):
+        return int(row.get("cnt", 0)) > 0
+    return int(row[0]) > 0 if row else False
 
 
 def get_stations():
@@ -43,34 +63,67 @@ def search_trains(source_station_id, dest_station_id, journey_date):
         if conn is None:
             return pd.DataFrame()
 
-        query = """
-            SELECT
-                t.train_id,
-                t.train_number,
-                t.train_name,
-                t.base_fare,
-                st1.station_code AS source_code,
-                s1.departure_time,
-                st2.station_code AS dest_code,
-                s2.arrival_time,
-                (s2.distance_km - s1.distance_km) AS distance_km,
-                COALESCE(ti.available_seats, t.total_seats) AS available_seats
-            FROM trains t
-            JOIN train_stops s1
-                ON t.train_id = s1.train_id AND s1.station_id = %s
-            JOIN stations st1
-                ON s1.station_id = st1.station_id
-            JOIN train_stops s2
-                ON t.train_id = s2.train_id AND s2.station_id = %s
-            JOIN stations st2
-                ON s2.station_id = st2.station_id
-            LEFT JOIN train_inventory ti
-                ON t.train_id = ti.train_id AND ti.journey_date = %s
-            WHERE s1.stop_sequence < s2.stop_sequence
-            ORDER BY s1.departure_time
-        """
-        params = (int(source_station_id), int(dest_station_id), str(journey_date))
         with conn.cursor() as cur:
+            has_train_id = _has_column(cur, "trains", "train_id")
+            has_base_fare = _has_column(cur, "trains", "base_fare")
+            has_total_seats = _has_column(cur, "trains", "total_seats")
+
+            fare_expr = "t.base_fare" if has_base_fare else f"{DEFAULT_BASE_FARE} AS base_fare"
+            seats_expr = "t.total_seats" if has_total_seats else f"{DEFAULT_TOTAL_SEATS} AS total_seats"
+            id_expr = "t.train_id" if has_train_id else "t.train_number AS train_id"
+
+            if has_train_id:
+                query = f"""
+                    SELECT
+                        {id_expr},
+                        t.train_number,
+                        t.train_name,
+                        {fare_expr},
+                        st1.station_code AS source_code,
+                        s1.departure_time,
+                        st2.station_code AS dest_code,
+                        s2.arrival_time,
+                        (s2.distance_km - s1.distance_km) AS distance_km,
+                        COALESCE(ti.available_seats, {seats_expr}) AS available_seats
+                    FROM trains t
+                    JOIN train_stops s1
+                        ON t.train_id = s1.train_id AND s1.station_id = %s
+                    JOIN stations st1
+                        ON s1.station_id = st1.station_id
+                    JOIN train_stops s2
+                        ON t.train_id = s2.train_id AND s2.station_id = %s
+                    JOIN stations st2
+                        ON s2.station_id = st2.station_id
+                    LEFT JOIN train_inventory ti
+                        ON t.train_id = ti.train_id AND ti.journey_date = %s
+                    WHERE s1.stop_sequence < s2.stop_sequence
+                    ORDER BY s1.departure_time
+                """
+                params = (int(source_station_id), int(dest_station_id), str(journey_date))
+            else:
+                query = f"""
+                    SELECT
+                        {id_expr},
+                        t.train_number,
+                        t.train_name,
+                        {fare_expr},
+                        t.source_code,
+                        t.departure_time,
+                        t.dest_code,
+                        t.arrival_time,
+                        NULL AS distance_km,
+                        {seats_expr} AS available_seats
+                    FROM trains t
+                    JOIN stations s1
+                        ON t.source_code = s1.station_code
+                    JOIN stations s2
+                        ON t.dest_code = s2.station_code
+                    WHERE s1.station_id = %s
+                      AND s2.station_id = %s
+                    ORDER BY t.departure_time
+                """
+                params = (int(source_station_id), int(dest_station_id))
+
             cur.execute(query, params)
             rows = cur.fetchall()
             columns = [col[0] for col in cur.description] if cur.description else []
@@ -107,35 +160,60 @@ def create_booking(
         conn.begin()
         cursor = conn.cursor(DictCursor)
 
-        cursor.execute(
-            "SELECT base_fare, total_seats FROM trains WHERE train_id = %s",
-            (int(train_id),),
-        )
-        train = cursor.fetchone()
+        has_train_id = _has_column(cursor, "trains", "train_id")
+        has_base_fare = _has_column(cursor, "trains", "base_fare")
+        has_total_seats = _has_column(cursor, "trains", "total_seats")
+
+        fare_col = "base_fare" if has_base_fare else f"{DEFAULT_BASE_FARE} AS base_fare"
+        seats_col = "total_seats" if has_total_seats else f"{DEFAULT_TOTAL_SEATS} AS total_seats"
+
+        if has_train_id:
+            cursor.execute(
+                f"SELECT train_id, {fare_col}, {seats_col} FROM trains WHERE train_id = %s",
+                (int(train_id),),
+            )
+            train = cursor.fetchone()
+            train_ref = int(train["train_id"]) if train else None
+        else:
+            cursor.execute(
+                f"SELECT train_number, {fare_col}, {seats_col} FROM trains WHERE train_number = %s",
+                (str(train_id),),
+            )
+            train = cursor.fetchone()
+            train_ref = train["train_number"] if train else None
+
         if not train:
             conn.rollback()
             return False, "Selected train was not found."
 
+        base_fare = float(train.get("base_fare") or DEFAULT_BASE_FARE)
+        total_seats = int(train.get("total_seats") or DEFAULT_TOTAL_SEATS)
+
+        bookings_train_col = "train_id" if _has_column(cursor, "bookings", "train_id") else "train_number"
+        inventory_train_col = (
+            "train_id" if _has_column(cursor, "train_inventory", "train_id") else "train_number"
+        )
+
         cursor.execute(
-            """
+            f"""
             SELECT inventory_id, available_seats
             FROM train_inventory
-            WHERE train_id = %s AND journey_date = %s
+            WHERE {inventory_train_col} = %s AND journey_date = %s
             FOR UPDATE
             """,
-            (int(train_id), str(journey_date)),
+            (train_ref, str(journey_date)),
         )
         inv = cursor.fetchone()
 
         if inv is None:
             cursor.execute(
-                """
-                INSERT INTO train_inventory (train_id, journey_date, available_seats)
+                f"""
+                INSERT INTO train_inventory ({inventory_train_col}, journey_date, available_seats)
                 VALUES (%s, %s, %s)
                 """,
-                (int(train_id), str(journey_date), int(train["total_seats"])),
+                (train_ref, str(journey_date), total_seats),
             )
-            available_seats = int(train["total_seats"])
+            available_seats = total_seats
         else:
             available_seats = int(inv["available_seats"])
 
@@ -145,21 +223,21 @@ def create_booking(
             return False, f"Only {available_seats} seat(s) available."
 
         cursor.execute(
-            """
+            f"""
             UPDATE train_inventory
             SET available_seats = available_seats - %s
-            WHERE train_id = %s AND journey_date = %s
+            WHERE {inventory_train_col} = %s AND journey_date = %s
             """,
-            (seat_count, int(train_id), str(journey_date)),
+            (seat_count, train_ref, str(journey_date)),
         )
 
-        total_fare = float(train["base_fare"]) * seat_count
+        total_fare = base_fare * seat_count
         pnr = _generate_pnr(cursor)
 
         cursor.execute(
-            """
+            f"""
             INSERT INTO bookings (
-                pnr_number, user_id, train_id,
+                pnr_number, user_id, {bookings_train_col},
                 source_station_id, destination_station_id,
                 journey_date, total_fare, status
             )
@@ -168,7 +246,7 @@ def create_booking(
             (
                 pnr,
                 int(user_id),
-                int(train_id),
+                train_ref,
                 int(source_station_id),
                 int(dest_station_id),
                 str(journey_date),
@@ -177,7 +255,7 @@ def create_booking(
         )
         booking_id = cursor.lastrowid
 
-        start_seat = int(train["total_seats"]) - available_seats + 1
+        start_seat = total_seats - available_seats + 1
         for idx, pax in enumerate(passengers):
             cursor.execute(
                 """
@@ -225,9 +303,14 @@ def cancel_booking(pnr_number):
         conn.begin()
         cursor = conn.cursor(DictCursor)
 
+        bookings_train_col = "train_id" if _has_column(cursor, "bookings", "train_id") else "train_number"
+        inventory_train_col = (
+            "train_id" if _has_column(cursor, "train_inventory", "train_id") else "train_number"
+        )
+
         cursor.execute(
-            """
-            SELECT booking_id, train_id, journey_date, status
+            f"""
+            SELECT booking_id, {bookings_train_col} AS train_ref, journey_date, status
             FROM bookings
             WHERE pnr_number = %s
             FOR UPDATE
@@ -253,12 +336,12 @@ def cancel_booking(pnr_number):
             (booking["booking_id"],),
         )
         cursor.execute(
-            """
+            f"""
             UPDATE train_inventory
             SET available_seats = available_seats + %s
-            WHERE train_id = %s AND journey_date = %s
+            WHERE {inventory_train_col} = %s AND journey_date = %s
             """,
-            (pax_count, booking["train_id"], booking["journey_date"]),
+            (pax_count, booking["train_ref"], booking["journey_date"]),
         )
 
         conn.commit()
@@ -283,84 +366,13 @@ def get_booking_by_pnr(pnr_number):
             return None, []
 
         cursor = conn.cursor(DictCursor)
+        has_train_id = _has_column(cursor, "trains", "train_id")
+        join_cond = "b.train_id = t.train_id" if has_train_id else "b.train_number = t.train_number"
+
         cursor.execute(
-            """
+            f"""
             SELECT
                 b.booking_id,
                 b.pnr_number,
                 b.journey_date,
                 b.total_fare,
-                b.status,
-                t.train_number,
-                t.train_name,
-                s1.station_code AS source_code,
-                s1.station_name AS source_name,
-                s2.station_code AS dest_code,
-                s2.station_name AS dest_name
-            FROM bookings b
-            JOIN trains t ON b.train_id = t.train_id
-            JOIN stations s1 ON b.source_station_id = s1.station_id
-            JOIN stations s2 ON b.destination_station_id = s2.station_id
-            WHERE b.pnr_number = %s
-            """,
-            (pnr_number.strip().upper(),),
-        )
-        booking = cursor.fetchone()
-        if not booking:
-            cursor.close()
-            return None, []
-
-        cursor.execute(
-            """
-            SELECT
-                p.full_name,
-                p.age,
-                p.gender,
-                p.berth_preference,
-                bp.seat_number
-            FROM booking_passengers bp
-            JOIN passengers p ON bp.passenger_id = p.passenger_id
-            WHERE bp.booking_id = %s
-            """,
-            (booking["booking_id"],),
-        )
-        passengers = cursor.fetchall()
-        cursor.close()
-        return booking, passengers
-    finally:
-        _close_connection(conn)
-
-
-def get_user_bookings(user_id):
-    conn = None
-    try:
-        conn = get_connection()
-        if conn is None:
-            return []
-
-        cursor = conn.cursor(DictCursor)
-        cursor.execute(
-            """
-            SELECT
-                b.pnr_number,
-                t.train_number,
-                t.train_name,
-                s1.station_code AS src,
-                s2.station_code AS dst,
-                b.journey_date,
-                b.total_fare,
-                b.status
-            FROM bookings b
-            JOIN trains t ON b.train_id = t.train_id
-            JOIN stations s1 ON b.source_station_id = s1.station_id
-            JOIN stations s2 ON b.destination_station_id = s2.station_id
-            WHERE b.user_id = %s
-            ORDER BY b.booking_id DESC
-            """,
-            (int(user_id),),
-        )
-        rows = cursor.fetchall()
-        cursor.close()
-        return rows
-    finally:
-        _close_connection(conn)
