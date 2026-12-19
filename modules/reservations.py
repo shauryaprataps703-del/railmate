@@ -1,12 +1,24 @@
 import secrets
 import pandas as pd
-from mysql.connector import Error
+import pymysql
+from pymysql.cursors import DictCursor
 from modules.database import get_connection
+
+
+def _close_connection(conn):
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
 
 def get_stations():
     conn = None
     try:
         conn = get_connection()
+        if conn is None:
+            return pd.DataFrame()
         query = """
             SELECT station_id, station_code, station_name, city
             FROM stations
@@ -18,11 +30,7 @@ def get_stations():
             columns = [col[0] for col in cur.description] if cur.description else []
         return pd.DataFrame(rows, columns=columns)
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        _close_connection(conn)
 
 
 def search_trains(source_station_id, dest_station_id, journey_date):
@@ -30,12 +38,11 @@ def search_trains(source_station_id, dest_station_id, journey_date):
         return pd.DataFrame()
 
     conn = None
-   
-                COALESCE(ti.available_seats, t.total_seats) AS available_seats
-            FROM trains t
-            JOIN train_stops s1
-                ON t.train_id = s1.train_id AND s1.station_id = %s try:
+    try:
         conn = get_connection()
+        if conn is None:
+            return pd.DataFrame()
+
         query = """
             SELECT
                 t.train_id,
@@ -47,6 +54,10 @@ def search_trains(source_station_id, dest_station_id, journey_date):
                 st2.station_code AS dest_code,
                 s2.arrival_time,
                 (s2.distance_km - s1.distance_km) AS distance_km,
+                COALESCE(ti.available_seats, t.total_seats) AS available_seats
+            FROM trains t
+            JOIN train_stops s1
+                ON t.train_id = s1.train_id AND s1.station_id = %s
             JOIN stations st1
                 ON s1.station_id = st1.station_id
             JOIN train_stops s2
@@ -58,29 +69,16 @@ def search_trains(source_station_id, dest_station_id, journey_date):
             WHERE s1.stop_sequence < s2.stop_sequence
             ORDER BY s1.departure_time
         """
- params = (int(source_station_id), int(dest_station_id), str(journey_date))
+        params = (int(source_station_id), int(dest_station_id), str(journey_date))
         with conn.cursor() as cur:
             cur.execute(query, params)
             rows = cur.fetchall()
             columns = [col[0] for col in cur.description] if cur.description else []
         return pd.DataFrame(rows, columns=columns)
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        with conn.cursor() as cur:
-            cur.execute(query, params)
-            rows = cur.fetchall()
-            columns = [col[0] for col in cur.description] if cur.description else []
-        return pd.DataFrame(rows, columns=columns)
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        _close_connection(conn)
+
+
 def _generate_pnr(cursor):
     while True:
         pnr = f"RM{secrets.randbelow(90000000) + 10000000}"
@@ -103,8 +101,11 @@ def create_booking(
     conn = None
     try:
         conn = get_connection()
-        conn.start_transaction()
-        cursor = conn.cursor(dictionary=True)
+        if conn is None:
+            return False, "Database connection failed."
+
+        conn.begin()
+        cursor = conn.cursor(DictCursor)
 
         cursor.execute(
             "SELECT base_fare, total_seats FROM trains WHERE train_id = %s",
@@ -203,21 +204,26 @@ def create_booking(
         conn.commit()
         cursor.close()
         return True, f"Booking confirmed! PNR: {pnr}"
-    except Error as exc:
-        if conn:
-            conn.rollback()
+    except pymysql.Error as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         return False, f"Booking failed: {exc}"
     finally:
-        if conn and conn.is_connected():
-            conn.close()
+        _close_connection(conn)
 
 
 def cancel_booking(pnr_number):
     conn = None
     try:
         conn = get_connection()
-        conn.start_transaction()
-        cursor = conn.cursor(dictionary=True)
+        if conn is None:
+            return False, "Database connection failed."
+
+        conn.begin()
+        cursor = conn.cursor(DictCursor)
 
         cursor.execute(
             """
@@ -258,19 +264,25 @@ def cancel_booking(pnr_number):
         conn.commit()
         cursor.close()
         return True, f"PNR {pnr_number.strip().upper()} cancelled and {pax_count} seat(s) restored."
-    except Error as exc:
-        if conn:
-            conn.rollback()
+    except pymysql.Error as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         return False, f"Cancellation failed: {exc}"
     finally:
-        if conn and conn.is_connected():
-            conn.close()
+        _close_connection(conn)
+
+
 def get_booking_by_pnr(pnr_number):
     conn = None
     try:
         conn = get_connection()
-        cursor = conn.cursor(dictionary=True)
+        if conn is None:
+            return None, []
 
+        cursor = conn.cursor(DictCursor)
         cursor.execute(
             """
             SELECT
@@ -295,6 +307,7 @@ def get_booking_by_pnr(pnr_number):
         )
         booking = cursor.fetchone()
         if not booking:
+            cursor.close()
             return None, []
 
         cursor.execute(
@@ -315,13 +328,17 @@ def get_booking_by_pnr(pnr_number):
         cursor.close()
         return booking, passengers
     finally:
-        if conn and conn.is_connected():
-            conn.close()
+        _close_connection(conn)
+
+
 def get_user_bookings(user_id):
     conn = None
     try:
         conn = get_connection()
-        cursor = conn.cursor(dictionary=True)
+        if conn is None:
+            return []
+
+        cursor = conn.cursor(DictCursor)
         cursor.execute(
             """
             SELECT
@@ -346,5 +363,4 @@ def get_user_bookings(user_id):
         cursor.close()
         return rows
     finally:
-        if conn and conn.is_connected():
-            conn.close()
+        _close_connection(conn)
