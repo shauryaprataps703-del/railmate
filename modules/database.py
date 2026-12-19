@@ -34,7 +34,23 @@ def get_connection():
         "database": database,
         "autocommit": False,
     }
-
+def test_connection():
+    conn = None
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1")
+        cursor.fetchone()
+        cursor.close()
+        return True, "Connected"
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     if "tidbcloud.com" in host or port == 4000:
         kwargs["ssl_disabled"] = False
 
