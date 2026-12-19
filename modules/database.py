@@ -1,6 +1,12 @@
 import os
-import mysql.connector
 import streamlit as st
+
+try:
+    import pymysql
+    _DRIVER = "pymysql"
+except ImportError:
+    import mysql.connector
+    _DRIVER = "connector"
 
 
 def _cfg(key: str, default: str = "") -> str:
@@ -25,6 +31,21 @@ def get_connection():
     user = _cfg("user", "root")
     password = _cfg("password", "")
     database = _cfg("database", "railmate_db")
+    use_ssl = "tidbcloud.com" in host or port == 4000
+
+    if _DRIVER == "pymysql":
+        kwargs = {
+            "host": host,
+            "port": port,
+            "user": user,
+            "password": password,
+            "database": database,
+            "autocommit": False,
+            "connect_timeout": 10,
+        }
+        if use_ssl:
+            kwargs["ssl"] = {"ssl": {}}
+        return pymysql.connect(**kwargs)
 
     kwargs = {
         "host": host,
@@ -33,7 +54,13 @@ def get_connection():
         "password": password,
         "database": database,
         "autocommit": False,
+        "connection_timeout": 10,
     }
+    if use_ssl:
+        kwargs["ssl_disabled"] = False
+    return mysql.connector.connect(**kwargs)
+
+
 def test_connection():
     conn = None
     try:
@@ -51,7 +78,3 @@ def test_connection():
                 conn.close()
             except Exception:
                 pass
-    if "tidbcloud.com" in host or port == 4000:
-        kwargs["ssl_disabled"] = False
-
-    return mysql.connector.connect(**kwargs)
