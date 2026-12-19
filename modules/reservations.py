@@ -90,10 +90,9 @@ def search_trains(source_station_id, dest_station_id, journey_date):
             has_train_stops = _table_exists(cur, "train_stops")
             has_train_inventory = _table_exists(cur, "train_inventory")
 
-            fare_expr = "t.base_fare" if has_base_fare else f"{DEFAULT_BASE_FARE} AS base_fare"
-            seats_expr = "t.total_seats" if has_total_seats else f"{DEFAULT_TOTAL_SEATS} AS total_seats"
-            id_expr = "t.train_id" if has_train_id else "t.train_number AS train_id"
-
+            fare_expr = "t.base_fare" if has_base_fare else f"{DEFAULT_BASE_FARE}"
+            seats_expr = "t.total_seats" if has_total_seats else f"{DEFAULT_TOTAL_SEATS}"
+            id_expr = "t.train_id" if has_train_id else "t.train_number"
             if has_train_id and has_train_stops:
                 inv_join = (
                     "LEFT JOIN train_inventory ti ON t.train_id = ti.train_id AND ti.journey_date = %s"
@@ -107,16 +106,25 @@ def search_trains(source_station_id, dest_station_id, journey_date):
                 )
                 query = f"""
                     SELECT
-                        {id_expr},
+                        {id_expr} AS train_id,
                         t.train_number,
                         t.train_name,
-                        {fare_expr},
-                        st1.station_code AS source_code,
-                        s1.departure_time,
-                        st2.station_code AS dest_code,
-                        s2.arrival_time,
-                        (s2.distance_km - s1.distance_km) AS distance_km,
-                        {avail_expr}
+                        {fare_expr} AS base_fare,
+                        t.source_code,
+                        t.departure_time,
+                        t.dest_code,
+                        t.arrival_time,
+                        NULL AS distance_km,
+                        {seats_expr} AS available_seats
+                    FROM trains t
+                    JOIN stations s1
+                        ON t.source_code = s1.station_code
+                    JOIN stations s2
+                        ON t.dest_code = s2.station_code
+                    WHERE s1.station_id = %s
+                      AND s2.station_id = %s
+                    ORDER BY t.departure_time
+                """
                     FROM trains t
                     JOIN train_stops s1
                         ON t.train_id = s1.train_id AND s1.station_id = %s
