@@ -58,14 +58,25 @@ def search_trains(source_station_id, dest_station_id, journey_date):
             WHERE s1.stop_sequence < s2.stop_sequence
             ORDER BY s1.departure_time
         """
-        return pd.read_sql(
-            query,
-            conn,
-            params=[int(source_station_id), int(dest_station_id), str(journey_date)],
-        )
+  def search_trains(source_station_id, dest_station_id, journey_date):
+    conn = None
+    try:
+        conn = get_connection()
+        if conn is None:
+            return pd.DataFrame()
+
+        params = (int(source_station_id), int(dest_station_id), str(journey_date))
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            columns = [col[0] for col in cur.description] if cur.description else []
+        return pd.DataFrame(rows, columns=columns)
     finally:
-        if conn and conn.is_connected():
-            conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 def _generate_pnr(cursor):
     while True:
         pnr = f"RM{secrets.randbelow(90000000) + 10000000}"
