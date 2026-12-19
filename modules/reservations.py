@@ -30,7 +30,11 @@ def search_trains(source_station_id, dest_station_id, journey_date):
         return pd.DataFrame()
 
     conn = None
-    try:
+   
+                COALESCE(ti.available_seats, t.total_seats) AS available_seats
+            FROM trains t
+            JOIN train_stops s1
+                ON t.train_id = s1.train_id AND s1.station_id = %s try:
         conn = get_connection()
         query = """
             SELECT
@@ -43,10 +47,6 @@ def search_trains(source_station_id, dest_station_id, journey_date):
                 st2.station_code AS dest_code,
                 s2.arrival_time,
                 (s2.distance_km - s1.distance_km) AS distance_km,
-                COALESCE(ti.available_seats, t.total_seats) AS available_seats
-            FROM trains t
-            JOIN train_stops s1
-                ON t.train_id = s1.train_id AND s1.station_id = %s
             JOIN stations st1
                 ON s1.station_id = st1.station_id
             JOIN train_stops s2
@@ -58,14 +58,18 @@ def search_trains(source_station_id, dest_station_id, journey_date):
             WHERE s1.stop_sequence < s2.stop_sequence
             ORDER BY s1.departure_time
         """
-  def search_trains(source_station_id, dest_station_id, journey_date):
-    conn = None
-    try:
-        conn = get_connection()
-        if conn is None:
-            return pd.DataFrame()
-
-        params = (int(source_station_id), int(dest_station_id), str(journey_date))
+ params = (int(source_station_id), int(dest_station_id), str(journey_date))
+        with conn.cursor() as cur:
+            cur.execute(query, params)
+            rows = cur.fetchall()
+            columns = [col[0] for col in cur.description] if cur.description else []
+        return pd.DataFrame(rows, columns=columns)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         with conn.cursor() as cur:
             cur.execute(query, params)
             rows = cur.fetchall()
