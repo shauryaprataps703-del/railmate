@@ -3,7 +3,6 @@ import pandas as pd
 from mysql.connector import Error
 from modules.database import get_connection
 
-
 def get_stations():
     conn = None
     try:
@@ -13,10 +12,17 @@ def get_stations():
             FROM stations
             ORDER BY station_name
         """
-        return pd.read_sql(query, conn)
+        with conn.cursor() as cur:
+            cur.execute(query)
+            rows = cur.fetchall()
+            columns = [col[0] for col in cur.description] if cur.description else []
+        return pd.DataFrame(rows, columns=columns)
     finally:
-        if conn and conn.is_connected():
-            conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def search_trains(source_station_id, dest_station_id, journey_date):
